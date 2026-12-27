@@ -2,8 +2,8 @@
 
 A desktop app that installs, updates and removes `EntryNav2-CarPlay` on the head unit over an ENET cable, without a terminal.
 
-> [!WARNING]
-> **This app is new and has not been tested in a car yet.** The proven way is still the [installation over SSH](../README.md#installation).
+> [!NOTE]
+> **This app is a beta.** A first install with the macOS app worked in our F20. Updating and removing with the app, and the Windows and Linux versions, have not been tested in a car yet. The proven way is still the [installation over SSH](../README.md#installation).
 
 ## What you need
 
@@ -67,7 +67,7 @@ There is often no internet in the car. Open **Versions** and select **Download f
 
 ## In the car
 
-1. Park the car in P and switch the ignition on. Connect a charger if you have one.
+1. Park the car in P and switch the ignition on. Connect a charger or another stable power supply: the app asks you to confirm this before it installs.
 2. Plug the ENET cable into the diagnostic (OBD) socket and into the computer. Turn off any VPN.
 3. Under **Connection** the app looks for the head unit. If it does not find it, type the address, usually `169.254.1.0`.
 4. The usual password is already filled in. If yours is different, change it. Select **Connect**.
