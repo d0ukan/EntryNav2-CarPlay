@@ -8,7 +8,7 @@ The first install, and the step up from `v0.3.1` or older, needs the ENET cable 
 4. In the CarPlay menu in iDrive, select **Update from USB stick**. After the check, the row shows what it will install, for example *Install the update*.
 5. Select the row again within 30 seconds to install. iDrive restarts by itself.
 
-This has been tested on a simulated head unit, but nobody has confirmed it in a car yet. Keep the ENET cable around for now.
+USB updates have been tested in cars and work.
 
 **The screen can stay black for about three minutes during the restart. This is normal: leave the ignition on and wait.** The update from `v0.4.0-beta.3` always restarts this slow way, because the installed version does the restart. From `v0.4.0-beta.4` on, the head unit is asked for a faster restart, and the slow one is used if that does not work. The faster restart has not been tried on every model yet. To always use the slow one, create the empty file `/var/local/data/CarPlay/fast_restart.disabled`.
 
