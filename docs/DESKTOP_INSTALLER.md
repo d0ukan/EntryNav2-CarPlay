@@ -5,6 +5,8 @@ A desktop app that installs, updates and removes `EntryNav2-CarPlay` on the head
 > [!NOTE]
 > **This app is a beta.** A first install with the macOS app worked in our F20. Updating and removing with the app, and the Windows and Linux versions, have not been tested in a car yet. The proven way is still the [installation over SSH](../README.md#installation).
 
+The [installation video](https://youtu.be/QbVBfGoI7BE) shows the app step by step.
+
 ## What you need
 
 - A BMW or MINI with the EntryNav2 (`HU_ENTRYNAV2`) head unit
