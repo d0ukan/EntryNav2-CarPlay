@@ -554,6 +554,14 @@ void applyDaemonFileConfig(const DaemonFileConfig& file_cfg, CarPlayDaemonConfig
     daemon_cfg.connectivity_config.wireless_firewall_config.ipv4 = file_cfg.wireless_firewall_ipv4;
     daemon_cfg.connectivity_config.alps_config.dial_phone = file_cfg.bt_dial;
     daemon_cfg.connectivity_config.alps_config.dial_takeover = file_cfg.bt_dial_takeover;
+    {
+        const WifiApConfig& ap = daemon_cfg.connectivity_config.wifi_ap_config;
+        std::vector<std::string>& wifi =
+            daemon_cfg.connectivity_config.alps_config.dial_wifi_interfaces;
+        wifi.clear();
+        wifi.push_back(ap.native_interface_name);
+        wifi.push_back(ap.interface_name);
+    }
     daemon_cfg.connectivity_config.wireless_firewall_config.ip6tables_path =
         file_cfg.wired_firewall_ip6tables;
     daemon_cfg.connectivity_config.usb_bridge_config.ncm_class_requests =

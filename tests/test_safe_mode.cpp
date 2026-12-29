@@ -492,6 +492,12 @@ TEST_CASE(callsThePhoneByDefault) {
             plat::applyDaemonFileConfig(f, d);
             CHECK_EQ(cases[i].dial, d.connectivity_config.alps_config.dial_phone);
             CHECK_EQ(cases[i].takeover, d.connectivity_config.alps_config.dial_takeover);
+            // Never called in a car without Wi-Fi.
+            const std::vector<std::string>& wifi =
+                d.connectivity_config.alps_config.dial_wifi_interfaces;
+            REQUIRE(wifi.size() == 2U);
+            CHECK_EQ(std::string("wlan0"), wifi[0]);
+            CHECK_EQ(std::string("wlan1"), wifi[1]);
         }
     }
     removeTempDir(dir);

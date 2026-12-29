@@ -492,6 +492,10 @@ public:
           connect_req_calls(0),
           apps_disconnect_calls(0),
           dropped_slots(0U),
+          apps_connect_calls(0),
+          asked_back(0U),
+          apps_return(true),
+          refuse_beside_bmw(false),
           apps_drop(true),
           call_failure(0U),
           phone_generation(0U),
@@ -521,6 +525,10 @@ public:
     int connect_req_calls;
     int apps_disconnect_calls;
     unsigned dropped_slots;  // bit n: slot n was asked to go down
+    int apps_connect_calls;
+    unsigned asked_back;     // bit n: slot n was asked to come up again
+    bool apps_return;        // whether it then does
+    bool refuse_beside_bmw;  // calls fail (status 4) while a BMW link is up
     bool apps_drop;         // whether the slot really goes down when asked
     uint8_t call_failure;   // answer to every call; 0 = none
     uint32_t phone_generation;
@@ -533,7 +541,17 @@ public:
         }
         return true;
     }
-    virtual uint8_t takeCallFailure() { return call_failure; }
+    virtual bool requestAppsConnect(uint8_t instance) {
+        ++apps_connect_calls;
+        asked_back |= 1U << instance;
+        if (apps_return && mem_ != NULL) {
+            mem_->setSlotUniform(instance, 2U, 1U, true, carplay::platform::genericSppUuidPair());
+        }
+        return true;
+    }
+    virtual uint8_t takeCallFailure() {
+        return refuse_beside_bmw && apps_disconnect_calls == 0 ? 4U : call_failure;
+    }
 
     virtual bool requestSppConnect() {
         ++connect_req_calls;
@@ -1776,8 +1794,9 @@ TEST_CASE(alpsManagerDropsBmwAppsOnlyForTheCall) {
             }
         }
     };
-    // 0: takeover off; 1: call answered; 2: every call fails; 3: slot 0 does not go down
-    for (int mode = 0; mode < 4; ++mode) {
+    // 0: takeover off; 1: call answered beside BMW Apps; 2: every call fails; 3: no answer, and
+    // slot 0 does not go down; 4: only the call beside BMW Apps fails
+    for (int mode = 0; mode < 5; ++mode) {
         Reactor reactor(&fakeClockNs);
         REQUIRE(reactor.init());
         FakeSppMemoryBackend mem;
@@ -1787,6 +1806,7 @@ TEST_CASE(alpsManagerDropsBmwAppsOnlyForTheCall) {
         FakeAlpsSppLink fake_link(&mem);
         fake_link.call_failure = (mode == 2) ? 4U : 0U;
         fake_link.apps_drop = (mode != 3);
+        fake_link.refuse_beside_bmw = (mode == 4);
         AlpsSppManagerConfig cfg;
         cfg.double_read_delay_ms = 0U;
         cfg.restore_poll_interval_ms = 0U;
@@ -1805,18 +1825,21 @@ TEST_CASE(alpsManagerDropsBmwAppsOnlyForTheCall) {
         Tick::run(reactor, 14000);
         CHECK_EQ(0, fake_link.apps_disconnect_calls);
         Tick::run(reactor, 4000);
-        CHECK_EQ(mode == 0 ? 0 : 1, fake_link.apps_disconnect_calls);
-        if (mode == 1) {
-            CHECK_EQ(1, fake_link.connect_req_calls);
+        CHECK_EQ(mode == 2 || mode == 4 ? 1 : 0, fake_link.apps_disconnect_calls);
+        if (mode == 1 || mode == 4) {
+            CHECK_EQ(mode == 1 ? 1 : 2, fake_link.connect_req_calls);
             BtAddr peer;
             REQUIRE(BtAddr::parse("AA:BB:CC:DD:EE:FF", peer));
             fake_link.simulateConnect(peer);
         }
         Tick::run(reactor, 60000);
-        CHECK_EQ(mode == 0 ? 0 : 1, fake_link.apps_disconnect_calls);  // never again by itself
-        const int calls[] = {1, 1, 4, 0};
+        CHECK_EQ(mode < 2 ? 0 : 1, fake_link.apps_disconnect_calls);  // never again by itself
+        const int calls[] = {1, 1, 5, 1, 2};
         CHECK_EQ(calls[mode], fake_link.connect_req_calls);
+        // Given back once CarPlay gave up, not while it runs, and only what we really took.
+        CHECK_EQ(mode == 2 ? 1 : 0, fake_link.apps_connect_calls);
         mgr.stop(&err);
+        CHECK_EQ(mode == 2 || mode == 4 ? 1 : 0, fake_link.apps_connect_calls);
         Tick::run(reactor, 5000);
         CHECK_EQ(calls[mode], fake_link.connect_req_calls);
     }
@@ -1847,6 +1870,7 @@ TEST_CASE(alpsManagerDropsBmwSlot1Too) {
         if (mode == 2) {
             mem.setSlotUniform(kAlpsBmwAppsSlot, 2U, 1U, true, generic);
         }
+        fake_link.refuse_beside_bmw = true;
         fake_link.phone_generation = 1U;
         for (int i = 0; i < 180; ++i) {
             g_fake_clock_ns += 100LL * 1000000LL;
@@ -1854,9 +1878,107 @@ TEST_CASE(alpsManagerDropsBmwSlot1Too) {
         }
         CHECK_EQ(mode, fake_link.apps_disconnect_calls);
         CHECK_EQ(mode == 1 ? 2U : 3U, fake_link.dropped_slots);
-        CHECK_EQ(1, fake_link.connect_req_calls);
+        CHECK_EQ(2, fake_link.connect_req_calls);  // refused beside BMW's links, then without them
+        CHECK_EQ(0U, fake_link.asked_back);
         mgr.stop(&err);
+        CHECK_EQ(fake_link.dropped_slots, fake_link.asked_back);
     }
+}
+
+TEST_CASE(alpsManagerGivesBmwLinksBackOnlyWhenCarPlayIsOver) {
+    // 0: it does not come up: asked twice, then left alone; 1: the phone has left: BMW reconnects by
+    // itself; 2: the car opened it first; 3: CarPlay runs on over Wi-Fi without Bluetooth
+    for (int mode = 0; mode < 4; ++mode) {
+        Reactor reactor(&fakeClockNs);
+        REQUIRE(reactor.init());
+        FakeSppMemoryBackend mem;
+        const std::vector<uint8_t>& generic = carplay::platform::genericSppUuidPair();
+        mem.setSlotUniform(kAlpsBmwAppsSlot, 2U, 1U, true, generic);
+        mem.setSlotDisconnectedGeneric(kAlpsNativeCarPlaySlot);
+        mem.setSlotDisconnectedGeneric(kAlpsSpareSlot);
+        FakeAlpsSppLink fake_link(&mem);
+        fake_link.apps_return = false;
+        fake_link.call_failure = 4U;
+        AlpsSppManagerConfig cfg;
+        cfg.double_read_delay_ms = 0U;
+        cfg.restore_poll_interval_ms = 1U;
+        cfg.give_back_wait_ms = 5;
+        cfg.dial_phone = true;
+        cfg.dial_takeover = true;
+        cfg.dial_max_attempts = 1U;
+        RecordingManagerListener listener;
+        AlpsSppManager mgr(reactor, listener, cfg, &mem, &fake_link);
+        std::string err;
+        REQUIRE(mgr.start(&err));
+        fake_link.phone_generation = 1U;
+        for (int i = 0; i < 220; ++i) {
+            g_fake_clock_ns += 100LL * 1000000LL;
+            reactor.runOnce(0);
+        }
+        CHECK_EQ(1, fake_link.apps_disconnect_calls);
+        CHECK_EQ(0, fake_link.apps_connect_calls);
+        if (mode == 1) {
+            fake_link.phone_generation = 0U;
+        } else if (mode == 2) {
+            mem.setSlotUniform(kAlpsBmwAppsSlot, 2U, 1U, true, generic);
+        } else if (mode == 3) {
+            mgr.callWhenPhoneReturns();
+        }
+        for (int i = 0; i < 1200; ++i) {
+            g_fake_clock_ns += 100LL * 1000000LL;
+            reactor.runOnce(0);
+        }
+        CHECK_EQ(mode == 0 ? 2 : 0, fake_link.apps_connect_calls);
+        CHECK_EQ(1, fake_link.apps_disconnect_calls);
+        mgr.stop(&err);
+        CHECK_EQ(mode == 0 ? 2 : (mode == 3 ? 1 : 0), fake_link.apps_connect_calls);
+    }
+}
+
+TEST_CASE(alpsManagerDoesNotCallInACarWithoutWifi) {
+    char wifi_name[48];
+    snprintf(wifi_name, sizeof(wifi_name), "alps_wlan_%d", static_cast<int>(getpid()));
+    const std::string wifi_path = std::string("/tmp/") + wifi_name;
+    remove(wifi_path.c_str());
+    Reactor reactor(&fakeClockNs);
+    REQUIRE(reactor.init());
+    FakeSppMemoryBackend mem;
+    mem.setSlotUniform(kAlpsBmwAppsSlot, 2U, 1U, true, carplay::platform::genericSppUuidPair());
+    mem.setSlotDisconnectedGeneric(kAlpsNativeCarPlaySlot);
+    mem.setSlotDisconnectedGeneric(kAlpsSpareSlot);
+    FakeAlpsSppLink fake_link(&mem);
+    fake_link.refuse_beside_bmw = true;
+    AlpsSppManagerConfig cfg;
+    cfg.double_read_delay_ms = 0U;
+    cfg.restore_poll_interval_ms = 0U;
+    cfg.dial_phone = true;
+    cfg.dial_takeover = true;
+    cfg.net_sysfs_dir = "/tmp";
+    cfg.dial_wifi_interfaces.push_back("alps_no_such_wlan");
+    cfg.dial_wifi_interfaces.push_back(wifi_name);
+    RecordingManagerListener listener;
+    AlpsSppManager mgr(reactor, listener, cfg, &mem, &fake_link);
+    std::string err;
+    REQUIRE(mgr.start(&err));
+    fake_link.phone_generation = 1U;
+    for (int i = 0; i < 3000; ++i) {
+        g_fake_clock_ns += 100LL * 1000000LL;
+        reactor.runOnce(0);
+    }
+    CHECK_EQ(0, fake_link.connect_req_calls);
+    CHECK_EQ(0, fake_link.apps_disconnect_calls);  // My BMW stays connected
+    // Wi-Fi that shows up later (a driver still loading) counts, with all the attempts left.
+    FILE* f = fopen(wifi_path.c_str(), "w");
+    REQUIRE(f != NULL);
+    fclose(f);
+    for (int i = 0; i < 230; ++i) {
+        g_fake_clock_ns += 100LL * 1000000LL;
+        reactor.runOnce(0);
+    }
+    CHECK(fake_link.connect_req_calls >= 2);
+    CHECK_EQ(1, fake_link.apps_disconnect_calls);
+    mgr.stop(&err);
+    remove(wifi_path.c_str());
 }
 
 TEST_CASE(alpsManagerLeavesABrokenLinkAloneWithoutDial) {
@@ -2229,6 +2351,22 @@ TEST_CASE(dbusAlpsSppLinkWithFakeDbusTable) {
         REQUIRE(req.args.size() == 2U);
         CHECK(req.args[0].u64 == 1ULL);
         CHECK_EQ(static_cast<uint8_t>(0U), req.args[1].u8);
+    }
+
+    // Giving it back names the phone, function 1 and that instance; without a phone nothing is sent.
+    CHECK(!link.requestAppsConnect(0U));
+    CHECK(link.adoptPhone(phone_bd));
+    CHECK(!link.requestAppsConnect(2U));
+    CHECK(!link.requestAppsConnect(kAlpsSpareSlot));
+    REQUIRE(link.requestAppsConnect(0U));
+    {
+        LockGuard g(FakeDbusWorld::instance().mu);
+        const FakeDbusMsg& req = FakeDbusWorld::instance().sent_link_reqs.back();
+        CHECK_EQ(std::string("BtApplDeviceConnectReq"), req.member);
+        REQUIRE(req.args.size() == 3U);
+        CHECK_BYTES_EQ(std::vector<uint8_t>(phone_bd, phone_bd + 6), req.args[0].bytes);
+        CHECK(req.args[1].u64 == 1ULL);
+        CHECK_EQ(static_cast<uint8_t>(0U), req.args[2].u8);
     }
 
     // Inject BtApplDeviceConnectInd(status=0, addr=6B, function=1, instance=5)

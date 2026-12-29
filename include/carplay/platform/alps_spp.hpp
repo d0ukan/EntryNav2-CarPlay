@@ -232,6 +232,8 @@ public:
     /// Drops one of BMW's own SPP links (function 1, instance 0 or 1; anything else is refused).
     /// Only with `bt_dial_takeover`.
     virtual bool requestAppsDisconnect(uint8_t /*instance*/) { return false; }
+    /// Asks the car to open one of BMW's own SPP links (instance 0 or 1) to the phone again.
+    virtual bool requestAppsConnect(uint8_t /*instance*/) { return false; }
     /// Status of our last refused or failed call, cleared by reading it; 0 = none.
     virtual uint8_t takeCallFailure() { return 0U; }
     virtual void disconnectLink(const std::string& reason = "local disconnect") = 0;
@@ -265,6 +267,7 @@ public:
     virtual uint32_t phoneGeneration();
     virtual bool adoptPhone(const uint8_t address[6]);
     virtual bool requestAppsDisconnect(uint8_t instance);
+    virtual bool requestAppsConnect(uint8_t instance);
     virtual uint8_t takeCallFailure();
     virtual void disconnectLink(const std::string& reason = "local disconnect");
     virtual bool sendData(const uint8_t* data, size_t len);
@@ -302,8 +305,13 @@ struct AlpsSppManagerConfig {
     unsigned dial_max_attempts;
     uint32_t dial_again_delay_ms;  // after a session, or when the car or our own slot is busy
     unsigned dial_max_busy;        // "busy" answers that are not counted as attempts
+    /// Network interfaces of which one must exist before the phone is called: without Wi-Fi in the
+    /// car the call is for nothing. Empty = always call.
+    std::vector<std::string> dial_wifi_interfaces;
+    std::string net_sysfs_dir;
     /// `bt_dial_takeover`: the iPhone seems to give its iAP2 link to BMW Apps (slot 0) first, so drop
-    /// that link just before each call. Slot 0 is never touched otherwise. Default as above.
+    /// that link once a call beside it has failed, and ask the car to open it again when CarPlay
+    /// stops or gives up. Slot 0 is never touched otherwise. Default as above.
     bool dial_takeover;
     uint32_t takeover_first_delay_ms;  // lets BMW's own connections settle
     uint32_t takeover_poll_ms;
@@ -311,6 +319,8 @@ struct AlpsSppManagerConfig {
     uint32_t takeover_redial_ms;
     uint32_t takeover_answer_timeout_ms;
     unsigned takeover_max_calls;       // calls per attempt while slot 0 stays free
+    unsigned give_back_tries;          // requests per BMW link after CarPlay gave up
+    int give_back_wait_ms;             // per link, when CarPlay stops
 
     AlpsSppManagerConfig()
         : double_read_delay_ms(20U),
@@ -329,13 +339,16 @@ struct AlpsSppManagerConfig {
           dial_max_attempts(5U),
           dial_again_delay_ms(5000U),
           dial_max_busy(120U),
+          net_sysfs_dir("/sys/class/net"),
           dial_takeover(false),
           takeover_first_delay_ms(15000U),
           takeover_poll_ms(100U),
           takeover_drop_timeout_ms(3000U),
           takeover_redial_ms(700U),
           takeover_answer_timeout_ms(8000U),
-          takeover_max_calls(4U) {}
+          takeover_max_calls(4U),
+          give_back_tries(2U),
+          give_back_wait_ms(1000) {}
 };
 
 class AlpsSppManagerListener {
@@ -417,7 +430,12 @@ private:
     void adoptConnectedPhone();
     /// Bit n set: BMW's SPP slot n (0 or 1) holds a phone. False when slot 0 is unreadable.
     bool readBmwLinks(unsigned& up, std::string* text = NULL);
+    bool wifiPresent() const;
+    void startCallBesideBmw();
     void startTakeover();
+    /// One request for the next BMW link we dropped that is still down. False when none is left.
+    bool giveBackOneBmwLink();
+    void giveBackBmwLinksNow();
     void handleTakeoverTimer();
     void endTakeover();
 
@@ -453,6 +471,12 @@ private:
     uint32_t takeover_timer_id_;
     int64_t takeover_deadline_ns_;
     unsigned takeover_calls_;
+    bool beside_bmw_;         // this call goes out with BMW's links still up
+    bool beside_bmw_failed_;  // tried once in this run: from now on drop them first
+    bool no_wifi_logged_;
+    bool wait_for_return_;    // CarPlay runs on without Bluetooth: leave everything alone
+    unsigned dropped_links_;  // bit n: we dropped BMW's slot n and have not given it back
+    unsigned give_back_calls_[2];
 
     bool started_;
     bool connected_;

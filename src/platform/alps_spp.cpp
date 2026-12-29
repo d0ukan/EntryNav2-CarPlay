@@ -20,6 +20,7 @@
 #include <windows.h>
 #endif
 
+#include "carplay/platform/file_util.hpp"
 #include "carplay/platform/log.hpp"
 #include "carplay/platform/thread.hpp"
 #include "carplay/platform/wifi_link.hpp"
@@ -497,6 +498,7 @@ bool DbusAlpsSppLink::requestSppConnect() { return false; }
 uint32_t DbusAlpsSppLink::phoneGeneration() { return 0U; }
 bool DbusAlpsSppLink::adoptPhone(const uint8_t /*address*/[6]) { return false; }
 bool DbusAlpsSppLink::requestAppsDisconnect(uint8_t) { return false; }
+bool DbusAlpsSppLink::requestAppsConnect(uint8_t) { return false; }
 uint8_t DbusAlpsSppLink::takeCallFailure() { return 0U; }
 void DbusAlpsSppLink::disconnectLink(const std::string&) {}
 bool DbusAlpsSppLink::sendData(const uint8_t*, size_t) { return false; }
@@ -702,6 +704,36 @@ struct DbusAlpsSppLink::Impl {
             api.message_unref(msg);
         }
         return ok;
+    }
+
+    /// BtApplDeviceConnectReq(ay address, t function, y instance) to the phone the car has.
+    /// Called with `request_mu` and `mu` held; releases `mu`.
+    bool sendConnectRequestAndUnlock(uint8_t instance) {
+        const std::string target_owner = owner;
+        uint8_t address[6];
+        memcpy(address, car_phone, sizeof(address));
+        pthread_mutex_unlock(&mu);
+
+        DbusMessage* m = api.message_new_method_call(
+            target_owner.c_str(), kAlpsDbusPath, kAlpsDbusDmInterface, "BtApplDeviceConnectReq");
+        bool valid = false;
+        if (m != NULL) {
+            DbusMessageIterRaw it;
+            DbusMessageIterRaw sub;
+            memset(&it, 0, sizeof(it));
+            memset(&sub, 0, sizeof(sub));
+            api.message_iter_init_append(m, &it);
+            const uint8_t* bytes = address;
+            const uint64_t function = kAlpsDmFunctionSpp;
+            if (api.message_iter_open_container(&it, kDbusTypeArray, "y", &sub) != 0) {
+                const bool filled =
+                    api.message_iter_append_fixed_array(&sub, kDbusTypeByte, &bytes, 6) != 0;
+                valid = api.message_iter_close_container(&it, &sub) != 0 && filled &&
+                        api.message_iter_append_basic(&it, kDbusTypeUint64, &function) != 0 &&
+                        api.message_iter_append_basic(&it, kDbusTypeByte, &instance) != 0;
+            }
+        }
+        return sendMethodNoReply(m, valid);
     }
 
     static int filterCallback(DbusConnection* /*conn*/, DbusMessage* m, void* arg) {
@@ -1590,35 +1622,28 @@ bool DbusAlpsSppLink::requestSppConnect() {
         pthread_mutex_unlock(&impl_->request_mu);
         return false;
     }
-    const std::string target_owner = impl_->owner;
     const uint8_t target_inst = impl_->inst;
-    uint8_t address[6];
-    memcpy(address, impl_->car_phone, sizeof(address));
     impl_->call_waiting = true;
     impl_->call_failure = 0U;
-    pthread_mutex_unlock(&impl_->mu);
+    const bool ok = impl_->sendConnectRequestAndUnlock(target_inst);
+    pthread_mutex_unlock(&impl_->request_mu);
+    return ok;
+}
 
-    // BtApplDeviceConnectReq(ay address, t function, y instance)
-    DbusMessage* m = impl_->api.message_new_method_call(
-        target_owner.c_str(), kAlpsDbusPath, kAlpsDbusDmInterface, "BtApplDeviceConnectReq");
-    bool valid = false;
-    if (m != NULL) {
-        DbusMessageIterRaw it;
-        DbusMessageIterRaw sub;
-        memset(&it, 0, sizeof(it));
-        memset(&sub, 0, sizeof(sub));
-        impl_->api.message_iter_init_append(m, &it);
-        const uint8_t* bytes = address;
-        const uint64_t function = kAlpsDmFunctionSpp;
-        if (impl_->api.message_iter_open_container(&it, kDbusTypeArray, "y", &sub) != 0) {
-            const bool filled =
-                impl_->api.message_iter_append_fixed_array(&sub, kDbusTypeByte, &bytes, 6) != 0;
-            valid = impl_->api.message_iter_close_container(&it, &sub) != 0 && filled &&
-                    impl_->api.message_iter_append_basic(&it, kDbusTypeUint64, &function) != 0 &&
-                    impl_->api.message_iter_append_basic(&it, kDbusTypeByte, &target_inst) != 0;
-        }
+bool DbusAlpsSppLink::requestAppsConnect(uint8_t slot) {
+    if (slot != kAlpsBmwAppsSlot && slot != kAlpsNativeCarPlaySlot) {
+        return false;
     }
-    const bool ok = impl_->sendMethodNoReply(m, valid);
+    pthread_mutex_lock(&impl_->request_mu);
+    pthread_mutex_lock(&impl_->mu);
+    if (!impl_->active || impl_->monitor || impl_->link_up || impl_->inst == slot ||
+        impl_->car_phone_generation == 0U) {
+        pthread_mutex_unlock(&impl_->mu);
+        pthread_mutex_unlock(&impl_->request_mu);
+        return false;
+    }
+    impl_->call_waiting = false;  // the answer to this one is not about our own call
+    const bool ok = impl_->sendConnectRequestAndUnlock(slot);
     pthread_mutex_unlock(&impl_->request_mu);
     return ok;
 }
@@ -1687,6 +1712,11 @@ AlpsSppManager::AlpsSppManager(Reactor& reactor,
       takeover_timer_id_(Reactor::kNoTimer),
       takeover_deadline_ns_(0),
       takeover_calls_(0U),
+      beside_bmw_(false),
+      beside_bmw_failed_(false),
+      no_wifi_logged_(false),
+      wait_for_return_(false),
+      dropped_links_(0U),
       started_(false),
       connected_(false),
       active_slot_(0),
@@ -1696,6 +1726,8 @@ AlpsSppManager::AlpsSppManager(Reactor& reactor,
       baseline_interface_(0),
       restore_attempted_(false),
       restore_succeeded_(false) {
+    give_back_calls_[0] = 0U;
+    give_back_calls_[1] = 0U;
     link_->setListener(&link_adapter_);
 }
 
@@ -1798,6 +1830,10 @@ bool AlpsSppManager::start(std::string* error_out) {
         dial_paused_ = false;
         dial_next_ns_ = 0;
         adopt_checks_ = 5U;
+        beside_bmw_failed_ = false;
+        no_wifi_logged_ = false;
+        wait_for_return_ = false;
+        dropped_links_ = 0U;
         adopted_ = false;
         advert_timer_id_ = reactor_.startTimer(1000, 1000, &advert_handler_);
     }
@@ -2026,6 +2062,7 @@ bool AlpsSppManager::stop(std::string* error_out) {
     if (borrowed_) {
         ok = restoreBorrowedSlot(error_out);
     }
+    giveBackBmwLinksNow();
 
     link_->stop();
     reader_.close();
@@ -2114,11 +2151,13 @@ void AlpsSppManager::setCallsPaused(bool paused, bool fresh_calls) {
         dial_next_ns_ = reactor_.now() + static_cast<int64_t>(config_.dial_again_delay_ms) * 1000000LL;
     }
     dial_paused_ = paused;
+    wait_for_return_ = false;
 }
 
 void AlpsSppManager::callWhenPhoneReturns() {
     dial_attempts_ = config_.dial_max_attempts;
     dial_paused_ = false;
+    wait_for_return_ = true;
 }
 
 void AlpsSppManager::adoptConnectedPhone() {
@@ -2157,6 +2196,8 @@ void AlpsSppManager::dialPhoneIfDue() {
         dial_generation_ = generation;
         dial_attempts_ = 0U;
         dial_busy_ = 0U;
+        wait_for_return_ = false;
+        dropped_links_ = 0U;  // BMW opens its links again by itself when a phone connects
         endTakeover();
         const uint32_t delay_ms = adopted_ ? config_.dial_adopted_delay_ms
                                   : config_.dial_takeover ? config_.takeover_first_delay_ms
@@ -2169,8 +2210,21 @@ void AlpsSppManager::dialPhoneIfDue() {
         }
         return;
     }
-    if (generation == 0U || takeover_phase_ != kTakeoverIdle ||
-        dial_attempts_ >= config_.dial_max_attempts || now_ns < dial_next_ns_) {
+    if (generation == 0U || takeover_phase_ != kTakeoverIdle || now_ns < dial_next_ns_) {
+        return;
+    }
+    if (dial_attempts_ >= config_.dial_max_attempts) {
+        if (!wait_for_return_ && giveBackOneBmwLink()) {
+            dial_next_ns_ = now_ns + static_cast<int64_t>(config_.dial_again_delay_ms) * 1000000LL;
+        }
+        return;
+    }
+    if (!wifiPresent()) {
+        if (!no_wifi_logged_) {
+            no_wifi_logged_ = true;
+            CARPLAY_LOG_WARN("alps", "no Wi-Fi in this car: not calling the phone for wireless CarPlay");
+        }
+        dial_next_ns_ = now_ns + static_cast<int64_t>(config_.dial_again_delay_ms) * 1000000LL;
         return;
     }
     // Seen in a car: while our slot still holds the old link every call is answered "busy".
@@ -2189,7 +2243,14 @@ void AlpsSppManager::dialPhoneIfDue() {
         readBmwLinks(up, &text);
         CARPLAY_LOG_INFO("alps", "CarPlay call attempt %u of %u; BMW links: %s",
                          dial_attempts_, config_.dial_max_attempts, text.c_str());
-        startTakeover();
+        if (dial_attempts_ > 1U) {
+            beside_bmw_failed_ = true;
+        }
+        if (up != 0U && !beside_bmw_failed_) {
+            startCallBesideBmw();
+        } else {
+            startTakeover();
+        }
         return;
     }
     AppsSlot apps;
@@ -2203,8 +2264,87 @@ void AlpsSppManager::dialPhoneIfDue() {
                      !apps_read ? "unreadable" : (apps.connected ? "connected" : "not connected"));
 }
 
+bool AlpsSppManager::wifiPresent() const {
+    for (size_t i = 0; i < config_.dial_wifi_interfaces.size(); ++i) {
+        if (pathExists(joinPath(config_.net_sysfs_dir, config_.dial_wifi_interfaces[i]))) {
+            return true;
+        }
+    }
+    return config_.dial_wifi_interfaces.empty();
+}
+
+void AlpsSppManager::startCallBesideBmw() {
+    endTakeover();
+    const bool sent = link_->requestSppConnect();
+    CARPLAY_LOG_INFO("alps", "calling the phone for CarPlay on slot %u, BMW's links stay up: %s",
+                     static_cast<unsigned>(active_slot_), sent ? "request sent" : "request not sent");
+    if (!sent) {
+        return;
+    }
+    beside_bmw_ = true;
+    takeover_phase_ = kTakeoverCalling;
+    takeover_deadline_ns_ =
+        reactor_.now() + static_cast<int64_t>(config_.takeover_answer_timeout_ms) * 1000000LL;
+    takeover_timer_id_ = reactor_.startTimer(static_cast<int>(config_.takeover_poll_ms),
+                                             static_cast<int>(config_.takeover_poll_ms),
+                                             &advert_handler_);
+}
+
+bool AlpsSppManager::giveBackOneBmwLink() {
+    unsigned up = 0U;
+    if (dropped_links_ == 0U || !readBmwLinks(up)) {
+        return dropped_links_ != 0U;
+    }
+    dropped_links_ &= ~up;
+    for (uint8_t slot = 0U; slot < 2U; ++slot) {
+        if ((dropped_links_ & (1U << slot)) == 0U) {
+            continue;
+        }
+        if (give_back_calls_[slot] >= config_.give_back_tries) {
+            dropped_links_ &= ~(1U << slot);
+            CARPLAY_LOG_WARN("alps", "BMW's phone link on slot %u did not come back",
+                             static_cast<unsigned>(slot));
+            continue;
+        }
+        ++give_back_calls_[slot];
+        const bool sent = link_->requestAppsConnect(slot);
+        CARPLAY_LOG_INFO("alps", "asking the car to open BMW's phone link on slot %u again: %s",
+                         static_cast<unsigned>(slot), sent ? "request sent" : "request not sent");
+        return true;
+    }
+    return false;
+}
+
+void AlpsSppManager::giveBackBmwLinksNow() {
+    if (dropped_links_ == 0U || link_->phoneGeneration() != dial_generation_) {
+        return;  // nothing taken, or the phone has left
+    }
+    for (uint8_t slot = 0U; slot < 2U; ++slot) {
+        unsigned up = 0U;
+        if (readBmwLinks(up)) {
+            dropped_links_ &= ~up;
+        }
+        if ((dropped_links_ & (1U << slot)) == 0U) {
+            continue;
+        }
+        const bool sent = link_->requestAppsConnect(slot);
+        CARPLAY_LOG_INFO("alps", "CarPlay stops: asking the car to open BMW's phone link on slot %u again: %s",
+                         static_cast<unsigned>(slot), sent ? "request sent" : "request not sent");
+        // One at a time: the car refuses a second request while it works on the first.
+        const int64_t deadline_ms = monotonicMillis() + config_.give_back_wait_ms;
+        while (sent && monotonicMillis() < deadline_ms) {
+            if (readBmwLinks(up) && (up & (1U << slot)) != 0U) {
+                break;
+            }
+            sleepPlatformMs(config_.restore_poll_interval_ms);
+        }
+    }
+    dropped_links_ = 0U;
+}
+
 void AlpsSppManager::endTakeover() {
     takeover_phase_ = kTakeoverIdle;
+    beside_bmw_ = false;
     if (takeover_timer_id_ != Reactor::kNoTimer) {
         reactor_.cancelTimer(takeover_timer_id_);
         takeover_timer_id_ = Reactor::kNoTimer;
@@ -2265,6 +2405,8 @@ void AlpsSppManager::startTakeover() {
         if (!sent) {
             return;
         }
+        dropped_links_ |= 1U << slot;
+        give_back_calls_[slot] = 0U;
     }
     takeover_phase_ = kTakeoverDropping;
     takeover_deadline_ns_ =
@@ -2305,13 +2447,23 @@ void AlpsSppManager::handleTakeoverTimer() {
         if (failure == 0U) {
             if (now_ns >= takeover_deadline_ns_) {
                 CARPLAY_LOG_WARN("alps", "no answer to the CarPlay call");
-                endTakeover();
+                if (beside_bmw_) {
+                    beside_bmw_failed_ = true;
+                    startTakeover();
+                } else {
+                    endTakeover();
+                }
             }
             return;
         }
-        CARPLAY_LOG_INFO("alps", "CarPlay call %u of %u failed: status=%u; BMW links up: %s0x%x",
-                         takeover_calls_, config_.takeover_max_calls,
-                         static_cast<unsigned>(failure), apps_read ? "" : "changing, ", up);
+        if (beside_bmw_) {
+            CARPLAY_LOG_INFO("alps", "the CarPlay call beside BMW's links failed: status=%u",
+                             static_cast<unsigned>(failure));
+        } else {
+            CARPLAY_LOG_INFO("alps", "CarPlay call %u of %u failed: status=%u; BMW links up: %s0x%x",
+                             takeover_calls_, config_.takeover_max_calls,
+                             static_cast<unsigned>(failure), apps_read ? "" : "changing, ", up);
+        }
         if (failure == kAlpsStatusBusy && dial_busy_ < config_.dial_max_busy) {
             // The car's connection manager is occupied (its own reconnect, pairing, a search), for
             // over a minute in one log, and refuses disconnects too. The phone was never called,
@@ -2323,6 +2475,11 @@ void AlpsSppManager::handleTakeoverTimer() {
             dial_next_ns_ =
                 now_ns + static_cast<int64_t>(config_.dial_again_delay_ms) * 1000000LL;
             endTakeover();
+            return;
+        }
+        if (beside_bmw_) {
+            beside_bmw_failed_ = true;
+            startTakeover();
             return;
         }
         if (takeover_calls_ >= config_.takeover_max_calls) {
